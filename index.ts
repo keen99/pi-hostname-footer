@@ -138,13 +138,19 @@ export default function (pi: ExtensionAPI) {
 
   // Cached git status. Refreshed on branch change, tool end, and interval.
   let cachedStatus: { cwd: string; status: GitStatus } | undefined;
+  let cachedAt = 0;
   const STATUS_TTL_MS = 5_000;
   let statusTimer: NodeJS.Timeout | undefined;
 
   function refreshStatus(cwd: string): GitStatus {
-    if (cachedStatus && cachedStatus.cwd === cwd) return cachedStatus.status;
+    // TTL-aware: if the 5s poll dies for any reason (extension API mismatch
+    // on an older pi, etc.), the cache must not serve a stale branch forever.
+    if (cachedStatus && cachedStatus.cwd === cwd && Date.now() - cachedAt < STATUS_TTL_MS) {
+      return cachedStatus.status;
+    }
     const status = resolveGitStatus(cwd);
     cachedStatus = { cwd, status };
+    cachedAt = Date.now();
     return status;
   }
 
@@ -185,15 +191,22 @@ export default function (pi: ExtensionAPI) {
 
     ctx.ui.setFooter((tui, theme, footerData) => {
       const requestRender = () => tui.requestRender();
-      const unsub = footerData.onBranchChange(() => {
-        cachedStatus = undefined;
-        requestRender();
-      });
+      let unsub: (() => void) | undefined;
+      try {
+        // Older pi versions may not expose onBranchChange; a throw here would
+        // skip startStatusPoll below and leave the git cache stale forever.
+        unsub = footerData.onBranchChange?.(() => {
+          cachedStatus = undefined;
+          requestRender();
+        });
+      } catch {
+        /* reactive branch events unavailable — TTL + poll still cover us */
+      }
       startStatusPoll(requestRender);
 
       return {
         dispose: () => {
-          unsub();
+          unsub?.();
           stopStatusPoll();
         },
         invalidate() {},
